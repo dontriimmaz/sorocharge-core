@@ -271,6 +271,9 @@ pub fn verify_entry(
     }
 
     let transfer = extract_transfer_args(&xdr_entry.root_invocation)?;
+    if expected.payer == expected.recipient || transfer.from == transfer.to {
+        return Err(SorochargeError::PayerEqualsRecipient);
+    }
 
     if transfer.asset_contract != expected.asset_contract {
         return Err(SorochargeError::AssetMismatch);
@@ -751,6 +754,20 @@ mod tests {
             Err(SorochargeError::AmountNonPositive),
             "verify_entry should reject amount < 0"
         );
+    }
+
+    #[test]
+    fn rejects_payer_equals_recipient() {
+        let f = load("legacy_transfer_signed");
+        let mut expected = f.expected.clone();
+        expected.recipient = expected.payer.clone();
+        let result = verify_entry(
+            &f.signed,
+            &expected,
+            f.valid_until_ledger - 1,
+            &f.network_passphrase,
+        );
+        assert_eq!(result, Err(SorochargeError::PayerEqualsRecipient));
     }
 
     #[test]

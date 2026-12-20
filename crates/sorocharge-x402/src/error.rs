@@ -267,3 +267,128 @@ impl From<SorochargeError> for X402Error {
         Self::Signing(e)
     }
 }
+
+impl X402Error {
+    /// Maps the error to the x402 spec's machine-readable reason code for `/verify`.
+    ///
+    /// If an error variant does not have a dedicated spec code, it falls back to
+    /// `"invalid_payment_payload"` for payload/verification issues or `"internal_error"`
+    /// for infrastructure/unexpected failures, as documented.
+    pub fn verify_reason_code(&self) -> &'static str {
+        match self {
+            Self::InvalidPaymentPayload { .. }
+            | Self::XdrDecodingFailed { .. }
+            | Self::UnexpectedTransactionShape { .. }
+            | Self::ForbiddenCredentialType
+            | Self::FacilitatorAddressConflict
+            | Self::UnsupportedNetwork { .. }
+            | Self::XdrEncodingFailed { .. }
+            | Self::Signing(_) => "invalid_payment_payload",
+            Self::RpcFailed { .. } => "rpc_failed",
+            Self::FeeExceedsCeiling { .. } => "fee_exceeds_ceiling",
+            _ => "internal_error",
+        }
+    }
+
+    /// Maps the error to the x402 spec's machine-readable reason code for `/settle`.
+    ///
+    /// If an error variant does not have a dedicated spec code, it falls back to
+    /// `"settlement_failed"` for transaction execution issues or `"internal_error"`
+    /// for infrastructure/unexpected failures, as documented.
+    pub fn settle_reason_code(&self) -> &'static str {
+        match self {
+            Self::SettlementFailed { .. } => "settlement_failed",
+            Self::RpcFailed { .. } => "rpc_failed",
+            Self::FeeExceedsCeiling { .. } => "fee_exceeds_ceiling",
+            Self::InvalidPaymentPayload { .. }
+            | Self::XdrDecodingFailed { .. }
+            | Self::UnexpectedTransactionShape { .. }
+            | Self::ForbiddenCredentialType
+            | Self::FacilitatorAddressConflict
+            | Self::UnsupportedNetwork { .. }
+            | Self::XdrEncodingFailed { .. }
+            | Self::Signing(_) => "invalid_payment_payload",
+            _ => "internal_error",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_x402_error_reason_code_mappings() {
+        let err_http = X402Error::HttpRequestFailed { reason: "test".into() };
+        assert_eq!(err_http.verify_reason_code(), "internal_error");
+        assert_eq!(err_http.settle_reason_code(), "internal_error");
+
+        let err_client = X402Error::HttpClientBuildFailed { reason: "test".into() };
+        assert_eq!(err_client.verify_reason_code(), "internal_error");
+        assert_eq!(err_client.settle_reason_code(), "internal_error");
+
+        let err_status = X402Error::UnexpectedStatus { status: 404 };
+        assert_eq!(err_status.verify_reason_code(), "internal_error");
+        assert_eq!(err_status.settle_reason_code(), "internal_error");
+
+        let err_status_pay = X402Error::UnexpectedStatusAfterPayment { status: 500 };
+        assert_eq!(err_status_pay.verify_reason_code(), "internal_error");
+        assert_eq!(err_status_pay.settle_reason_code(), "internal_error");
+
+        let err_missing = X402Error::MissingPaymentRequiredHeader;
+        assert_eq!(err_missing.verify_reason_code(), "internal_error");
+        assert_eq!(err_missing.settle_reason_code(), "internal_error");
+
+        let err_inv_req = X402Error::InvalidPaymentRequired { reason: "test".into() };
+        assert_eq!(err_inv_req.verify_reason_code(), "internal_error");
+        assert_eq!(err_inv_req.settle_reason_code(), "internal_error");
+
+        let err_no_acc = X402Error::NoAcceptablePaymentRequirements;
+        assert_eq!(err_no_acc.verify_reason_code(), "internal_error");
+        assert_eq!(err_no_acc.settle_reason_code(), "internal_error");
+
+        let err_net = X402Error::UnsupportedNetwork { network: "stellar:testnet".into() };
+        assert_eq!(err_net.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_net.settle_reason_code(), "invalid_payment_payload");
+
+        let err_sign = X402Error::Signing(SorochargeError::UnsupportedNetwork { network: "".into() });
+        assert_eq!(err_sign.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_sign.settle_reason_code(), "invalid_payment_payload");
+
+        let err_xdr_enc = X402Error::XdrEncodingFailed { reason: "test".into() };
+        assert_eq!(err_xdr_enc.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_xdr_enc.settle_reason_code(), "invalid_payment_payload");
+
+        let err_inv_pay = X402Error::InvalidPaymentPayload { reason: "test".into() };
+        assert_eq!(err_inv_pay.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_inv_pay.settle_reason_code(), "invalid_payment_payload");
+
+        let err_xdr_dec = X402Error::XdrDecodingFailed { reason: "test".into() };
+        assert_eq!(err_xdr_dec.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_xdr_dec.settle_reason_code(), "invalid_payment_payload");
+
+        let err_shape = X402Error::UnexpectedTransactionShape { reason: "test".into() };
+        assert_eq!(err_shape.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_shape.settle_reason_code(), "invalid_payment_payload");
+
+        let err_cred = X402Error::ForbiddenCredentialType;
+        assert_eq!(err_cred.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_cred.settle_reason_code(), "invalid_payment_payload");
+
+        let err_conflict = X402Error::FacilitatorAddressConflict;
+        assert_eq!(err_conflict.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_conflict.settle_reason_code(), "invalid_payment_payload");
+
+        let err_rpc = X402Error::RpcFailed { reason: "test".into() };
+        assert_eq!(err_rpc.verify_reason_code(), "rpc_failed");
+        assert_eq!(err_rpc.settle_reason_code(), "rpc_failed");
+
+        let err_fee = X402Error::FeeExceedsCeiling { fee_stroops: 100, ceiling_stroops: 50 };
+        assert_eq!(err_fee.verify_reason_code(), "fee_exceeds_ceiling");
+        assert_eq!(err_fee.settle_reason_code(), "fee_exceeds_ceiling");
+
+        let err_settle = X402Error::SettlementFailed { reason: "test".into() };
+        assert_eq!(err_settle.verify_reason_code(), "internal_error");
+        assert_eq!(err_settle.settle_reason_code(), "settlement_failed");
+    }
+}

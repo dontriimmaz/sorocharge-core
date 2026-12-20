@@ -390,12 +390,16 @@ impl<'a> Facilitator<'a> {
                 invalid_reason: None,
                 payer: Some(params.payer.to_string()),
             }),
-            Err(e) => Ok(VerifyResponse {
+            Err(e) => {
+                let reason_code = e.verify_reason_code().to_string();
+                tracing::debug!(error = %e, reason_code = %reason_code, "x402 verify failed");
+                Ok(VerifyResponse {
                 is_valid: false,
-                invalid_reason: Some(e.to_string()),
+                    invalid_reason: Some(reason_code),
                 payer: None,
-            }),
+                })
         }
+    }
     }
 
     /// `POST /settle`: performs full verification independently (per spec:
@@ -467,9 +471,11 @@ impl<'a> Facilitator<'a> {
         let (tx, _auth_entry, params) = match self.validate(request).await {
             Ok(v) => v,
             Err(e) => {
+                let reason_code = e.settle_reason_code().to_string();
+                tracing::debug!(error = %e, reason_code = %reason_code, "x402 settle validation failed");
                 return Ok(SettlementResponse {
                     success: false,
-                    error_reason: Some(e.to_string()),
+                    error_reason: Some(reason_code),
                     payer: None,
                     transaction: String::new(),
                     network,
@@ -479,9 +485,12 @@ impl<'a> Facilitator<'a> {
         };
 
         let ScAddress::Account(facilitator_account_id) = self.facilitator_address() else {
+            let err = X402Error::XdrEncodingFailed { reason: "facilitator signer must be an Ed25519 account".to_string() };
+            let reason_code = err.settle_reason_code().to_string();
+            tracing::debug!(error = %err, reason_code = %reason_code, "x402 settle facilitator account type check failed");
             return Ok(SettlementResponse {
                 success: false,
-                error_reason: Some("facilitator signer must be an Ed25519 account".to_string()),
+                error_reason: Some(reason_code),
                 payer: None,
                 transaction: String::new(),
                 network,
@@ -520,9 +529,14 @@ impl<'a> Facilitator<'a> {
                 reason: e.to_string(),
             })?;
         if let Some(error) = simulation.error {
+            let err = X402Error::InvalidPaymentPayload {
+                reason: format!("settlement simulation failed: {error}"),
+            };
+            let reason_code = err.settle_reason_code().to_string();
+            tracing::debug!(error = %err, reason_code = %reason_code, "x402 settle simulation failed");
             return Ok(SettlementResponse {
                 success: false,
-                error_reason: Some(format!("settlement simulation failed: {error}")),
+                error_reason: Some(reason_code),
                 payer: Some(params.payer.to_string()),
                 transaction: String::new(),
                 network,
@@ -536,9 +550,14 @@ impl<'a> Facilitator<'a> {
             &params.recipient,
             params.amount,
         ) {
+            let err = X402Error::InvalidPaymentPayload {
+                reason: format!("settlement effects rejected: {e}"),
+            };
+            let reason_code = err.settle_reason_code().to_string();
+            tracing::debug!(error = %err, reason_code = %reason_code, "x402 settle effects rejected");
             return Ok(SettlementResponse {
                 success: false,
-                error_reason: Some(format!("settlement effects rejected: {e}")),
+                error_reason: Some(reason_code),
                 payer: Some(params.payer.to_string()),
                 transaction: String::new(),
                 network,
@@ -1041,6 +1060,32 @@ mod tests {
             "the rebuilt transaction must carry the simulation's Soroban resource data"
         );
         assert_eq!(tx.operations.len(), 1, "the operation must be preserved");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_and_settle_return_machine_readable_reason_codes_on_failure() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let mut request = request_for(&params, &payer);
+        request.payment_payload.accepted.scheme = "unsupported".to_string();
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        );
+
+        let verify_res = facilitator.verify(&request).await.expect("verify returns ok");
+        assert!(!verify_res.is_valid);
+        assert_eq!(verify_res.invalid_reason.as_deref(), Some("invalid_payment_payload"));
+
+        let settle_res = facilitator.settle(&request).await.expect("settle returns ok");
+        assert!(!settle_res.success);
+        assert_eq!(settle_res.error_reason.as_deref(), Some("invalid_payment_payload"));
     }
 
     /// Issue #149: `Facilitator::supported()` is a pure function — it reads

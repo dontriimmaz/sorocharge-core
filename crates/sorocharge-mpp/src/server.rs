@@ -242,6 +242,37 @@ mod issue_regression_tests {
     }
 
     #[tokio::test]
+    async fn push_mode_settlement_handles_not_found_failed_and_success() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let expected = charge_request(false);
+        let hash = "ab".repeat(32);
+        let credential = credential_for(&expected, Payload::Hash { hash: hash.clone() });
+
+        // Test NOT_FOUND returns TransactionNotLandedYet (retryable)
+        rpc.set_get_transaction(MockGetTransaction::NotFound);
+        let res_not_found = server.settle_credential(&credential, &expected, Utc::now(), false).await;
+        assert!(matches!(res_not_found, Err(MppError::TransactionNotLandedYet { .. })));
+
+        // Test FAILED returns VerificationFailed (permanent)
+        rpc.set_get_transaction(MockGetTransaction::Failed);
+        let res_failed = server.settle_credential(&credential, &expected, Utc::now(), false).await;
+        assert!(matches!(res_failed, Err(MppError::VerificationFailed { .. })));
+
+        // Test SUCCESS returns receipt
+        rpc.set_get_transaction(MockGetTransaction::Confirmed);
+        let res_success = server.settle_credential(&credential, &expected, Utc::now(), false).await;
+        assert!(matches!(res_success, Ok(SettlementOutcome::Settled(ref receipt)) if receipt.reference == hash));
+    }
+
+    #[tokio::test]
     async fn pending_settlement_status_reports_confirmed_failed_and_pending() {
         let server_signer = TestSigner::from_seed([0x22; 32]);
         let pending = PendingSettlement {
@@ -1141,10 +1172,23 @@ impl<'a> MppServer<'a> {
             },
         )
         .await?;
-        if response.status != "SUCCESS" {
+        match response.status.as_str() {
+            "SUCCESS" => {}
+            "NOT_FOUND" => {
+                return Err(MppError::TransactionNotLandedYet {
+                    transaction_hash: hash_hex.to_string(),
+                });
+            }
+            "FAILED" => {
             return Err(MppError::VerificationFailed {
+                    reason: format!("transaction failed on-chain: {hash_hex}"),
+                });
+            }
+            _ => {
+                return Err(MppError::VerificationFailed {
                 reason: format!("transaction status is {}", response.status),
             });
+            }
         }
         let envelope = response
             .envelope
