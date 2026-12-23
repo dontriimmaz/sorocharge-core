@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
@@ -62,10 +62,28 @@ const RETENTION_MARGIN_SECONDS: u64 = 3_600;
 /// RPC timeout while staying far below a resource server's request budget.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Facilitator configuration: the fee-safety ceiling and inclusion buffer
-/// the spec makes an operator-configurable circuit breaker rather than a
-/// protocol constant, plus the per-call timeout that bounds every Stellar
-/// RPC request.
+/// Default ceiling on how long a settlement transaction stays valid, and
+/// how long `settle` waits for it to confirm before giving up. Matches
+/// `stellar-rpc-client`'s own default RPC timeout, so a submission that
+/// `settle` reports as failed due to a timeout is also, by the time that
+/// report is made, no longer includable on-chain (see
+/// `rebuild_for_settlement`'s `max_time_unix` bound in `tx.rs`).
+const DEFAULT_SETTLE_TIMEOUT_SECONDS: u64 = 30;
+
+/// A conservative default ceiling on `paymentRequirements.maxTimeoutSeconds`.
+/// One hour of authorization validity is already generous for a payment
+/// flow that is supposed to complete in the time it takes to retry one
+/// HTTP request; it exists so a resource server (or anyone calling
+/// `/verify`/`/settle` directly) cannot hand this facilitator an
+/// authorization that stays signable for years of ledgers by sending a
+/// `maxTimeoutSeconds` near `u64::MAX`.
+const DEFAULT_MAX_TIMEOUT_SECONDS_CEILING: u64 = 3_600;
+
+/// Facilitator configuration: the fee-safety ceiling, inclusion buffer, and
+/// authorization-lifetime ceiling the spec makes operator-configurable
+/// circuit breakers rather than protocol constants, plus the per-call
+/// timeout that bounds every Stellar RPC request and the settlement
+/// validity window.
 ///
 /// # Examples
 ///
@@ -73,11 +91,12 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// use std::time::Duration;
 /// use sorocharge_x402::FacilitatorConfig;
 ///
-/// let config = FacilitatorConfig {
-///     max_transaction_fee_stroops: 100_000,
-///     inclusion_buffer_stroops: 200,
-///     rpc_timeout: Duration::from_secs(30),
-/// };
+/// // `#[non_exhaustive]`: start from the defaults and change what you need.
+/// let mut config = FacilitatorConfig::default();
+/// config.max_transaction_fee_stroops = 100_000;
+/// config.inclusion_buffer_stroops = 200;
+/// config.rpc_timeout = Duration::from_secs(30);
+/// config.settle_timeout_seconds = 60;
 ///
 /// assert_eq!(config.max_transaction_fee_stroops, 100_000);
 /// assert_eq!(config.inclusion_buffer_stroops, 200);
@@ -93,6 +112,22 @@ pub struct FacilitatorConfig {
     /// confirmation window for `sendTransaction`. Defaults to 30 seconds
     /// ([`DEFAULT_RPC_TIMEOUT`]).
     pub rpc_timeout: Duration,
+    /// The ceiling this facilitator enforces on
+    /// `paymentRequirements.maxTimeoutSeconds`, independent of whatever the
+    /// requesting resource server asks for. A request above this ceiling
+    /// is rejected as [`crate::error::X402Error::RequestedTimeoutExceedsCeiling`];
+    /// a request of exactly `0` is rejected as
+    /// [`crate::error::X402Error::RequestedTimeoutIsZero`] regardless of this
+    /// value, since a zero timeout can never produce a usable authorization.
+    pub max_timeout_seconds: u64,
+    /// How long a settlement transaction stays valid on-chain, and how long
+    /// `settle` waits for `sendTransaction`/`getTransaction` to confirm it
+    /// before giving up. Used both as the submitted transaction's
+    /// `Preconditions::Time` upper bound and as the explicit poll timeout,
+    /// so the two stay tied together: `settle` never reports failure while
+    /// the transaction could still land, and never reports a false success
+    /// window past the timeout it actually waited.
+    pub settle_timeout_seconds: u64,
 }
 
 impl Default for FacilitatorConfig {
@@ -101,6 +136,8 @@ impl Default for FacilitatorConfig {
             max_transaction_fee_stroops: DEFAULT_MAX_TRANSACTION_FEE_STROOPS,
             inclusion_buffer_stroops: MIN_INCLUSION_BUFFER_STROOPS,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            max_timeout_seconds: DEFAULT_MAX_TIMEOUT_SECONDS_CEILING,
+            settle_timeout_seconds: DEFAULT_SETTLE_TIMEOUT_SECONDS,
         }
     }
 }
@@ -190,6 +227,36 @@ impl DecodedPayment {
         hasher.update(&entry);
         hasher.update(&requirements);
         Ok(Hash(hasher.finalize().into()).to_string())
+    }
+}
+
+/// Applies `X402Error`'s rule for `settle`: a failure is reported as a
+/// spec-shaped `SettlementResponse { success: false, .. }`, never as `Err`.
+///
+/// Two variants stay `Err`, because `success: false` would be a false
+/// statement about them: [`X402Error::SettlementUnknown`] (the transaction
+/// was or may have been submitted and its outcome is not known) and
+/// [`X402Error::SettlementStoreFailed`] (the record that prevents a double
+/// submission could not be written or read).
+fn settle_outcome(
+    network: &str,
+    params: &ChargeParams,
+    outcome: Result<SettlementResponse, X402Error>,
+) -> Result<SettlementResponse, X402Error> {
+    match outcome {
+        Ok(response) => Ok(response),
+        Err(
+            e @ (X402Error::SettlementUnknown { .. } | X402Error::SettlementStoreFailed { .. }),
+        ) => Err(e),
+        Err(e) => Ok(SettlementResponse {
+            amount: Some(params.amount.to_string()),
+            ..failure(
+                network,
+                Some(params.payer.to_string()),
+                String::new(),
+                e.to_string(),
+            )
+        }),
     }
 }
 
@@ -640,29 +707,22 @@ impl<'a> Facilitator<'a> {
             // against valid_until_ledger will still catch any genuine overflow.
             current_ledger.saturating_add(u32::try_from(max_timeout_ledgers).unwrap_or(u32::MAX));
 
-        let expected_charge = ChargeParams {
-            asset_contract: asset_contract.clone(),
+        let params = ChargeParams {
+            asset_contract,
             amount,
             payer: transfer.from.clone(),
-            recipient: recipient.clone(),
+            recipient,
             valid_until_ledger,
         };
-        let verified = verify_entry(
+        verify_entry(
             &SignedEntry::from_xdr(auth_entry.clone()),
-            &expected_charge,
+            &params,
             current_ledger,
             &network.network_passphrase,
         )
         .map_err(|e| X402Error::InvalidPaymentPayload {
             reason: e.to_string(),
         })?;
-        let params = ChargeParams {
-            asset_contract,
-            amount,
-            payer: verified.payer,
-            recipient,
-            valid_until_ledger: verified.signature_expiration_ledger,
-        };
 
         let simulation = self
             .bounded_rpc(
@@ -903,9 +963,10 @@ impl<'a> Facilitator<'a> {
                     .saturating_add(RETENTION_MARGIN_SECONDS),
             );
             if self.store.claim(&key, &fingerprint, retain_for)?.is_none() {
-                return self
+                let outcome = self
                     .submit_claimed(network, network_state, &key, &payment, &params)
                     .await;
+                return settle_outcome(network, &params, outcome);
             }
         }
     }
@@ -1024,8 +1085,7 @@ impl<'a> Facilitator<'a> {
         // on-chain and for how long this call waits on confirmation below,
         // so a submission that times out is reliably one that can no
         // longer land later (see `rebuild_for_settlement`'s doc in `tx.rs`).
-        let max_time_unix = unix_time_now()
-            .saturating_add(self.config.settle_timeout_seconds);
+        let max_time_unix = unix_time_now().saturating_add(self.config.settle_timeout_seconds);
 
         // Refresh Soroban resource data and fee from a settle-time
         // simulation of the tx as the facilitator will actually submit it
@@ -1037,6 +1097,7 @@ impl<'a> Facilitator<'a> {
                 0,
                 SequenceNumber(sequence),
                 TransactionExt::V0,
+                max_time_unix,
             ),
             signatures: Default::default(),
         });
@@ -1056,7 +1117,7 @@ impl<'a> Facilitator<'a> {
                 format!("settlement simulation failed: {error}"),
             ));
         }
-        verify_transfer_effects(
+        if let Err(e) = verify_transfer_effects(
             &simulation.events,
             &params.asset_contract,
             &params.payer,
@@ -1101,6 +1162,7 @@ impl<'a> Facilitator<'a> {
                 u32::try_from(fee).unwrap_or(u32::MAX),
                 SequenceNumber(sequence),
                 TransactionExt::V1(soroban_data.clone()),
+                max_time_unix,
             );
             let hash =
                 Hash(
@@ -1159,19 +1221,44 @@ impl<'a> Facilitator<'a> {
             });
         };
 
+        // Wait exactly as long as the transaction can still be included (its
+        // `max_time_unix` bound above), so a timeout here means it can no
+        // longer land.
+        let settle_timeout = Duration::from_secs(self.config.settle_timeout_seconds);
         let outcome = match tokio::time::timeout(
-            self.config.rpc_timeout,
-            network_state.rpc.get_transaction_polling(&hash, None),
+            settle_timeout,
+            network_state
+                .rpc
+                .get_transaction_polling(&hash, Some(settle_timeout)),
         )
         .await
         {
-            Ok(Ok(_)) => SettlementResponse {
-                success: true,
-                error_reason: None,
-                payer,
-                transaction: hash.to_string(),
-                network: network.to_string(),
-                amount: Some(params.amount.to_string()),
+            // `SUCCESS` only means the operations did not trap. The receipt
+            // rests on what the landed transaction's own result meta shows,
+            // because state (or the token contract) can change between the
+            // settlement simulation and ledger close (issue #415).
+            Ok(Ok(response)) => match landed_transfer_events(&response).and_then(|events| {
+                verify_transfer_effects(
+                    &events,
+                    &params.asset_contract,
+                    &params.payer,
+                    &params.recipient,
+                    params.amount,
+                )
+                .map_err(|e| X402Error::SettledTransferMismatch {
+                    transaction_hash: hash.to_string(),
+                    reason: e.to_string(),
+                })
+            }) {
+                Ok(()) => SettlementResponse {
+                    success: true,
+                    error_reason: None,
+                    payer,
+                    transaction: hash.to_string(),
+                    network: network.to_string(),
+                    amount: Some(params.amount.to_string()),
+                },
+                Err(e) => failure(network, payer, hash.to_string(), e.to_string()),
             },
             // While polling, this variant means the transaction was included
             // in a ledger and failed there.
@@ -1186,9 +1273,8 @@ impl<'a> Facilitator<'a> {
             Err(_) => {
                 return Err(X402Error::SettlementUnknown {
                     reason: format!(
-                        "polling transaction {hash} timed out after {:?}; the transaction may \
-                         have been submitted and can still settle on-chain",
-                        self.config.rpc_timeout
+                        "polling transaction {hash} timed out after {settle_timeout:?}; it was \
+                         submitted, and its validity window has now closed"
                     ),
                 });
             }
@@ -1279,26 +1365,24 @@ fn unix_time_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// The single, documented conversion point from any `X402Error` `settle`
-/// encounters to the wire-shaped `SettlementResponse` the spec requires —
-/// see [`crate::error::X402Error`]'s top-level doc for the rule this
-/// implements. `payer`/`amount` are `Some` whenever `settle` had already
-/// resolved the payment's `ChargeParams` before the failure (i.e. every
-/// failure except one in `Facilitator::validate` itself).
-fn settlement_error_response(
-    network: String,
-    payer: Option<String>,
-    amount: Option<i128>,
-    error: &X402Error,
-) -> SettlementResponse {
-    SettlementResponse {
-        success: false,
-        error_reason: Some(error.to_string()),
-        payer,
-        transaction: String::new(),
-        network,
-        amount: amount.map(|a| a.to_string()),
-    }
+/// Re-encodes the diagnostic events a landed `GetTransactionResponse`
+/// decoded from its own result meta back to base64 XDR, so they go through
+/// [`verify_transfer_effects`] exactly as the simulation's events do.
+fn landed_transfer_events(
+    response: &stellar_rpc_client::GetTransactionResponse,
+) -> Result<Vec<String>, X402Error> {
+    response
+        .events
+        .diagnostic_events
+        .iter()
+        .map(|event| {
+            event
+                .to_xdr_base64(Limits::none())
+                .map_err(|e| X402Error::XdrEncodingFailed {
+                    reason: format!("landed diagnostic event: {e}"),
+                })
+        })
+        .collect()
 }
 
 fn tx_source_matches(source: &stellar_xdr::MuxedAccount, address: &Address) -> bool {
@@ -1627,7 +1711,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         let result = facilitator.validate(&request).await;
         assert!(
@@ -1655,7 +1740,13 @@ mod tests {
 
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
-        let facilitator = Facilitator::new(&rpc_client, &facilitator_signer, NETWORK.to_string(), config.clone());
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            config.clone(),
+        )
+        .expect("supported network");
 
         let result = facilitator.validate(&request).await;
         match result {
@@ -1687,7 +1778,13 @@ mod tests {
 
         let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
         let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
-        let facilitator = Facilitator::new(&rpc_client, &facilitator_signer, NETWORK.to_string(), config);
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            config,
+        )
+        .expect("supported network");
 
         let result = facilitator.validate(&request).await;
         assert!(
@@ -1721,7 +1818,10 @@ mod tests {
         // Per `X402Error`'s documented rule, `settle` never returns `Err`
         // for this: it surfaces as `Ok(SettlementResponse { success: false, .. })`
         // carrying the `FeeExceedsCeiling` reason text.
-        let response = facilitator.settle(&request).await.expect("settle never errs");
+        let response = facilitator
+            .settle(&request)
+            .await
+            .expect("settle never errs");
         assert!(!response.success, "a fee above the ceiling must not settle");
         let reason = response
             .error_reason
@@ -1920,64 +2020,6 @@ mod tests {
             ),
         }
         assert_eq!(tx.operations.len(), 1, "the operation must be preserved");
-    }
-
-    /// A landed transaction reporting `"SUCCESS"` whose own result-meta
-    /// events show a different transfer than what was verified
-    /// pre-submission must be reported as `SettledTransferMismatch`, not a
-    /// blind success — this is issue #415: `settle` must not trust
-    /// `"SUCCESS"` without checking what actually landed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn settle_rejects_a_landed_transaction_whose_events_dont_match() {
-        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
-        let payer = TestSigner::from_seed([0x33; 32]);
-        let params = charge_params(&payer.address());
-        let request = request_for(&params, &payer);
-
-        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
-        // The pre-submission simulation (used by `validate`/settlement
-        // re-simulation) reports the expected transfer, but the landed
-        // transaction's own result-meta events report a different
-        // recipient entirely — modeling state that changed, or a token
-        // contract upgrade, between simulation and execution.
-        let other_recipient: Address = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJ3XHA"
-            .parse()
-            .expect("valid address");
-        rpc.set_landed_events(vec![transfer_event_xdr(
-            &params.asset_contract,
-            &params.payer,
-            &other_recipient,
-            params.amount,
-        )]);
-        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
-        let facilitator = Facilitator::new(
-            &rpc_client,
-            &facilitator_signer,
-            NETWORK.to_string(),
-            FacilitatorConfig::default(),
-        );
-
-        match facilitator.settle(&request).await {
-            Err(X402Error::SettledTransferMismatch {
-                transaction_hash,
-                reason,
-            }) => {
-                assert!(
-                    !transaction_hash.is_empty(),
-                    "a mismatch must still carry the landed transaction's hash"
-                );
-                assert!(
-                    !reason.is_empty(),
-                    "a mismatch must carry a reason describing what differed"
-                );
-            }
-            other => panic!("expected SettledTransferMismatch, got {other:?}"),
-        }
-        assert_eq!(
-            rpc.submitted_transactions().len(),
-            1,
-            "the transaction must still have been submitted before the landed check ran"
-        );
     }
 
     /// Issue #149: `Facilitator::supported()` is a pure function — it reads
@@ -2302,10 +2344,8 @@ mod tests {
         let mut facilitator = fx.facilitator();
         let request = fx.request();
         facilitator.config.max_transaction_fee_stroops = 1;
-        assert!(matches!(
-            facilitator.settle(&request).await,
-            Err(X402Error::FeeExceedsCeiling { .. })
-        ));
+        let refused = facilitator.settle(&request).await.expect("settle");
+        assert!(!refused.success, "a fee above the ceiling must not settle");
         facilitator.config.max_transaction_fee_stroops = 50_000;
         assert!(facilitator.settle(&request).await.expect("settle").success);
     }
@@ -2744,8 +2784,11 @@ mod tests {
         )
         .expect("supported network");
         let result = bounded_call(facilitator.settle(&request)).await;
+        // `settle` reports the timeout as a failed settlement, not as `Err`.
         assert!(
-            matches!(result, Err(X402Error::RpcTimeout { ref method }) if method == "getAccount"),
+            matches!(&result, Ok(response) if !response.success
+                && response.error_reason.as_deref()
+                    == Some("Stellar RPC call getAccount timed out")),
             "expected RpcTimeout for getAccount, got {result:?}"
         );
 
@@ -2761,8 +2804,11 @@ mod tests {
         )
         .expect("supported network");
         let result = bounded_call(facilitator.settle(&request)).await;
+        // `settle` reports the timeout as a failed settlement, not as `Err`.
         assert!(
-            matches!(result, Err(X402Error::RpcTimeout { ref method }) if method == "simulateTransaction"),
+            matches!(&result, Ok(response) if !response.success
+                && response.error_reason.as_deref()
+                    == Some("Stellar RPC call simulateTransaction timed out")),
             "expected RpcTimeout for settle simulateTransaction, got {result:?}"
         );
 
@@ -2787,5 +2833,60 @@ mod tests {
             }
             other => panic!("expected SettlementUnknown for sendTransaction, got {other:?}"),
         }
+    }
+
+    /// Issue #415: a landed transaction reporting `"SUCCESS"` whose own
+    /// result-meta events show a different transfer than the one verified
+    /// before submission is a failed settlement, not a blind success, and
+    /// the receipt still names the landed transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_rejects_a_landed_transaction_whose_events_dont_match() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let request = request_for(&params, &payer);
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        let other_recipient = TestSigner::from_seed([0x44; 32]).address();
+        rpc.set_landed_events(vec![transfer_event_xdr(
+            &params.asset_contract,
+            &params.payer,
+            &other_recipient,
+            params.amount,
+        )]);
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        )
+        .expect("supported network");
+
+        let response = facilitator
+            .settle(&request)
+            .await
+            .expect("settle never errs");
+        assert!(
+            !response.success,
+            "a mismatched landed transfer must not settle"
+        );
+        assert!(
+            !response.transaction.is_empty(),
+            "a mismatch must still carry the landed transaction's hash"
+        );
+        assert!(
+            response
+                .error_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("does not show the expected transfer")),
+            "got {:?}",
+            response.error_reason
+        );
+        assert_eq!(
+            rpc.submitted_transactions().len(),
+            1,
+            "the transaction must still have been submitted before the landed check ran"
+        );
     }
 }
