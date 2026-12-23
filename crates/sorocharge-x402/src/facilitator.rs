@@ -826,12 +826,16 @@ impl<'a> Facilitator<'a> {
                 invalid_reason: None,
                 payer: Some(params.payer.to_string()),
             }),
-            Err(e) => Ok(VerifyResponse {
+            Err(e) => {
+                let reason_code = e.verify_reason_code().to_string();
+                tracing::debug!(error = %e, reason_code = %reason_code, "x402 verify failed");
+                Ok(VerifyResponse {
                 is_valid: false,
-                invalid_reason: Some(e.to_string()),
+                    invalid_reason: Some(reason_code),
                 payer: None,
-            }),
+                })
         }
+    }
     }
 
     /// `POST /settle`: performs full verification independently (per spec:
@@ -912,10 +916,21 @@ impl<'a> Facilitator<'a> {
     /// }
     /// ```
     pub async fn settle(&self, request: &SettleRequest) -> Result<SettlementResponse, X402Error> {
-        let network = request.payment_requirements.network.as_str();
-        let (network_state, payment) = match self.decode(request) {
-            Ok(decoded) => decoded,
-            Err(e) => return Ok(failure(network, None, String::new(), e.to_string())),
+let network = request.payment_requirements.network.as_str();
+        let (network_state, (tx, _auth_entry, params)) = match self.validate(request).await {
+            Ok(v) => v,
+            Err(e) => {
+                let reason_code = e.settle_reason_code().to_string();
+                tracing::debug!(error = %e, reason_code = %reason_code, "x402 settle validation failed");
+                return Ok(SettlementResponse {
+                    success: false,
+                    error_reason: Some(reason_code),
+                    payer: None,
+                    transaction: String::new(),
+                    network: network.to_string(),
+                    amount: None,
+                });
+            }
         };
         let key = payment.settlement_key()?;
         let fingerprint = payment.fingerprint(request)?;
@@ -942,7 +957,7 @@ impl<'a> Facilitator<'a> {
                 continue;
             }
 
-            let params = match self
+let params = match self
                 .validate_decoded(request, network_state, &payment)
                 .await
             {
@@ -1110,11 +1125,16 @@ impl<'a> Facilitator<'a> {
             )
             .await?;
         if let Some(error) = simulation.error {
+let err = X402Error::InvalidPaymentPayload {
+                reason: format!("settlement simulation failed: {error}"),
+            };
+            let reason_code = err.settle_reason_code().to_string();
+            tracing::debug!(error = %err, reason_code = %reason_code, "x402 settle simulation failed");
             return Ok(failure(
                 network,
                 payer,
                 String::new(),
-                format!("settlement simulation failed: {error}"),
+                reason_code,
             ));
         }
         if let Err(e) = verify_transfer_effects(
@@ -1124,11 +1144,16 @@ impl<'a> Facilitator<'a> {
             &params.recipient,
             params.amount,
         ) {
+let err = X402Error::InvalidPaymentPayload {
+                reason: format!("settlement effects rejected: {e}"),
+            };
+            let reason_code = err.settle_reason_code().to_string();
+            tracing::debug!(error = %err, reason_code = %reason_code, "x402 settle effects rejected");
             return Ok(failure(
                 network,
                 payer,
                 String::new(),
-                format!("settlement effects rejected: {e}"),
+                reason_code,
             ));
         }
 
@@ -2022,6 +2047,89 @@ mod tests {
         assert_eq!(tx.operations.len(), 1, "the operation must be preserved");
     }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_and_settle_return_machine_readable_reason_codes_on_failure() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let mut request = request_for(&params, &payer);
+        request.payment_payload.accepted.scheme = "unsupported".to_string();
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        );
+
+        let verify_res = facilitator.verify(&request).await.expect("verify returns ok");
+        assert!(!verify_res.is_valid);
+        assert_eq!(verify_res.invalid_reason.as_deref(), Some("invalid_payment_payload"));
+
+        let settle_res = facilitator.settle(&request).await.expect("settle returns ok");
+        assert!(!settle_res.success);
+        assert_eq!(settle_res.error_reason.as_deref(), Some("invalid_payment_payload"));
+    }
+
+    /// A landed transaction reporting `"SUCCESS"` whose own result-meta
+    /// events show a different transfer than what was verified
+    /// pre-submission must be reported as `SettledTransferMismatch`, not a
+    /// blind success — this is issue #415: `settle` must not trust
+    /// `"SUCCESS"` without checking what actually landed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_rejects_a_landed_transaction_whose_events_dont_match() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let request = request_for(&params, &payer);
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        // The pre-submission simulation (used by `validate`/settlement
+        // re-simulation) reports the expected transfer, but the landed
+        // transaction's own result-meta events report a different
+        // recipient entirely — modeling state that changed, or a token
+        // contract upgrade, between simulation and execution.
+        let other_recipient: Address = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJ3XHA"
+            .parse()
+            .expect("valid address");
+        rpc.set_landed_events(vec![transfer_event_xdr(
+            &params.asset_contract,
+            &params.payer,
+            &other_recipient,
+            params.amount,
+        )]);
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        );
+
+        match facilitator.settle(&request).await {
+            Err(X402Error::SettledTransferMismatch {
+                transaction_hash,
+                reason,
+            }) => {
+                assert!(
+                    !transaction_hash.is_empty(),
+                    "a mismatch must still carry the landed transaction's hash"
+                );
+                assert!(
+                    !reason.is_empty(),
+                    "a mismatch must carry a reason describing what differed"
+                );
+            }
+            other => panic!("expected SettledTransferMismatch, got {other:?}"),
+        }
+        assert_eq!(
+            rpc.submitted_transactions().len(),
+            1,
+            "the transaction must still have been submitted before the landed check ran"
+        );
+    }
     /// Issue #149: `Facilitator::supported()` is a pure function — it reads
     /// the facilitator's own configured network passphrase and signer
     /// address, and does no RPC. It must return, for a given

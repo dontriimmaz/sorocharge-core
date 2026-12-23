@@ -118,7 +118,11 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-deny
-        run: cargo install cargo-deny
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny
+          version: 0.16.1
+          locked: true
       - name: Run cargo-deny
         run: cargo deny check
 
@@ -135,7 +139,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@v4
         with:
           node-version: "22"
 
@@ -266,7 +270,10 @@ jobs:
           workspaces: crates/${{ matrix.crate }}/fuzz
 
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-fuzz
+          locked: true
 
       - name: Fuzz ${{ matrix.crate }}::${{ matrix.target }}
         # Run from inside `fuzz/` so its `rust-toolchain.toml` (nightly) is

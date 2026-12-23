@@ -61,6 +61,8 @@ pub enum SorochargeError {
     AssetMismatch,
     /// The entry's authorizing address does not match `ChargeParams::payer`.
     PayerMismatch,
+    /// The charge payer and recipient are the same address, which moves no value and is rejected.
+    PayerEqualsRecipient,
     /// The entry's amount does not match `ChargeParams::amount` exactly.
     AmountMismatch,
     /// The `to` argument of the entry's SEP-41 `transfer(from, to, amount)`
@@ -221,6 +223,7 @@ impl fmt::Display for SorochargeError {
             Self::AssetMismatch => write!(f, "asset contract does not match expected charge"),
             Self::PayerMismatch => write!(f, "authorizing address does not match expected payer"),
             Self::AmountMismatch => write!(f, "amount does not match expected charge"),
+            Self::PayerEqualsRecipient => write!(f, "payer and recipient cannot be the same address"),
             Self::AmountNonPositive => write!(f, "amount must be positive (non-zero)"),
             Self::RecipientMismatch => write!(f, "recipient does not match expected charge"),
             Self::InvalidSignature => write!(f, "signature is invalid for the entry's credential"),

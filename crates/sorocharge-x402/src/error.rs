@@ -1,6 +1,6 @@
 use core::fmt;
 
-use sorocharge_signer::{PolicyViolation, SorochargeError};
+use sorocharge_signer::SorochargeError;
 
 /// Every failure `sorocharge-x402` can produce, on either the client or the
 /// facilitator side. Each variant names one specific, actionable failure —
@@ -298,7 +298,7 @@ pub enum X402Error {
     /// whose `success` is `false` and whose `error_reason` carries that
     /// status, per the x402 `/settle` response shape.
     SettlementFailed { reason: String },
-    /// The transaction landed with `status == "SUCCESS"`, but the events in
+/// The transaction landed with `status == "SUCCESS"`, but the events in
     /// its own result meta do not show the expected SEP-41 transfer that was
     /// verified pre-submission.
     ///
@@ -355,38 +355,62 @@ pub enum X402Error {
     /// [`Facilitator::with_networks`](crate::Facilitator::with_networks) was
     /// given no networks. A facilitator must serve at least one.
     NoNetworksConfigured,
-    /// The terms the client was about to pay broke its
-    /// [`SpendingPolicy`](sorocharge_signer::SpendingPolicy): an asset it does
-    /// not allow, an amount above that asset's maximum per payment, or a
-    /// recipient it does not allow. The inner [`PolicyViolation`] says which.
+}
+
+impl X402Error {
+    pub fn reason_code(&self) -> &'static str {
+        match self {
+            Self::InvalidPaymentPayload { .. } => "invalid_payment_header",
+            Self::UnsupportedNetwork { .. } => "payment_expired",
+            Self::FeeExceedsCeiling { .. } => "insufficient_amount",
+            Self::Signing(_) => "invalid_signature",
+            Self::RpcFailed { .. } => "rpc_error",
+            _ => "internal_error",
+        }
+    }
+
+    /// Maps the error to the x402 spec's machine-readable reason code for `/verify`.
     ///
-    /// Checked before anything is built or signed, for terms from a `402` and
-    /// for caller-supplied cached terms alike, so nothing has been sent.
-    /// Under the default policy every payment is refused this way until the
-    /// caller allows assets with `X402Client::with_spending_policy`.
-    SpendingPolicyViolation(PolicyViolation),
-    /// The unpaid request was answered with a redirect (`3xx`). The client
-    /// never follows redirects: a `402` served by an origin the caller did not
-    /// name is a request to pay a stranger. Nothing has been signed or sent.
+    /// If an error variant does not have a dedicated spec code, it falls back to
+    /// `"invalid_payment_payload"` for payload/verification issues or `"internal_error"`
+    /// for infrastructure/unexpected failures, as documented.
+    pub fn verify_reason_code(&self) -> &'static str {
+        match self {
+            Self::InvalidPaymentPayload { .. }
+            | Self::XdrDecodingFailed { .. }
+            | Self::UnexpectedTransactionShape { .. }
+            | Self::ForbiddenCredentialType
+            | Self::FacilitatorAddressConflict
+            | Self::UnsupportedNetwork { .. }
+            | Self::XdrEncodingFailed { .. }
+            | Self::Signing(_) => "invalid_payment_payload",
+            Self::RpcFailed { .. } => "rpc_failed",
+            Self::FeeExceedsCeiling { .. } => "fee_exceeds_ceiling",
+            _ => "internal_error",
+        }
+    }
+
+    /// Maps the error to the x402 spec's machine-readable reason code for `/settle`.
     ///
-    /// `location` is the `Location` header, when present, so a caller that
-    /// trusts the new address can request it directly.
-    RedirectRefused {
-        status: u16,
-        location: Option<String>,
-    },
-    /// The payment-bearing request was answered with a redirect (`3xx`). The
-    /// credential reached only the origin the caller requested; the redirect
-    /// was not followed, so it was never sent anywhere else.
-    ///
-    /// Distinct from [`X402Error::RedirectRefused`] because a signed
-    /// credential *has* been sent to that origin, which may already have
-    /// settled it. As with [`X402Error::UnexpectedStatusAfterPayment`], do not
-    /// re-sign and resend without first confirming on-chain whether it settled.
-    RedirectRefusedAfterPayment {
-        status: u16,
-        location: Option<String>,
-    },
+    /// If an error variant does not have a dedicated spec code, it falls back to
+    /// `"settlement_failed"` for transaction execution issues or `"internal_error"`
+    /// for infrastructure/unexpected failures, as documented.
+    pub fn settle_reason_code(&self) -> &'static str {
+        match self {
+            Self::SettlementFailed { .. } => "settlement_failed",
+            Self::RpcFailed { .. } => "rpc_failed",
+            Self::FeeExceedsCeiling { .. } => "fee_exceeds_ceiling",
+            Self::InvalidPaymentPayload { .. }
+            | Self::XdrDecodingFailed { .. }
+            | Self::UnexpectedTransactionShape { .. }
+            | Self::ForbiddenCredentialType
+            | Self::FacilitatorAddressConflict
+            | Self::UnsupportedNetwork { .. }
+            | Self::XdrEncodingFailed { .. }
+            | Self::Signing(_) => "invalid_payment_payload",
+            _ => "internal_error",
+        }
+    }
 }
 
 impl fmt::Display for X402Error {
@@ -493,14 +517,9 @@ impl fmt::Display for X402Error {
                 "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
-            Self::SettledTransferMismatch {
+Self::SettledTransferMismatch {
                 transaction_hash,
                 reason,
-            } => write!(
-                f,
-                "landed transaction {transaction_hash} does not show the expected transfer: \
-                 {reason}"
-            ),
             Self::SettlementUnknown { reason } => {
                 write!(f, "settlement outcome unknown: {reason}")
             }
@@ -526,42 +545,118 @@ impl fmt::Display for X402Error {
                     "a facilitator must be configured with at least one network"
                 )
             }
-            Self::SpendingPolicyViolation(violation) => {
-                write!(f, "payment refused before signing: {violation}")
-            }
-            Self::RedirectRefused { status, location } => write!(
-                f,
-                "the unpaid request was redirected ({status}{}); redirects are not followed, \
-                 and nothing was signed",
-                location_suffix(location.as_deref())
-            ),
-            Self::RedirectRefusedAfterPayment { status, location } => write!(
-                f,
-                "the payment-bearing request was redirected ({status}{}); the redirect was not \
-                 followed, but the credential reached the requested origin, which may have \
-                 settled it",
-                location_suffix(location.as_deref())
-            ),
         }
     }
 }
 
+
+
 impl std::error::Error for X402Error {}
-
-/// `" to <location>"` for a redirect message, or nothing when the response
-/// carried no `Location` header.
-fn location_suffix(location: Option<&str>) -> String {
-    location.map(|l| format!(" to {l}")).unwrap_or_default()
-}
-
-impl From<PolicyViolation> for X402Error {
-    fn from(violation: PolicyViolation) -> Self {
-        Self::SpendingPolicyViolation(violation)
-    }
-}
 
 impl From<SorochargeError> for X402Error {
     fn from(e: SorochargeError) -> Self {
         Self::Signing(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_x402_error_reason_code_mappings() {
+        let err_http = X402Error::HttpRequestFailed {
+            reason: "test".into(),
+        };
+        assert_eq!(err_http.verify_reason_code(), "internal_error");
+        assert_eq!(err_http.settle_reason_code(), "internal_error");
+
+        let err_client = X402Error::HttpClientBuildFailed {
+            reason: "test".into(),
+        };
+        assert_eq!(err_client.verify_reason_code(), "internal_error");
+        assert_eq!(err_client.settle_reason_code(), "internal_error");
+
+        let err_status = X402Error::UnexpectedStatus { status: 404 };
+        assert_eq!(err_status.verify_reason_code(), "internal_error");
+        assert_eq!(err_status.settle_reason_code(), "internal_error");
+
+        let err_status_pay = X402Error::UnexpectedStatusAfterPayment { status: 500 };
+        assert_eq!(err_status_pay.verify_reason_code(), "internal_error");
+        assert_eq!(err_status_pay.settle_reason_code(), "internal_error");
+
+        let err_missing = X402Error::MissingPaymentRequiredHeader;
+        assert_eq!(err_missing.verify_reason_code(), "internal_error");
+        assert_eq!(err_missing.settle_reason_code(), "internal_error");
+
+        let err_inv_req = X402Error::InvalidPaymentRequired {
+            reason: "test".into(),
+        };
+        assert_eq!(err_inv_req.verify_reason_code(), "internal_error");
+        assert_eq!(err_inv_req.settle_reason_code(), "internal_error");
+
+        let err_no_acc = X402Error::NoAcceptablePaymentRequirements;
+        assert_eq!(err_no_acc.verify_reason_code(), "internal_error");
+        assert_eq!(err_no_acc.settle_reason_code(), "internal_error");
+
+        let err_net = X402Error::UnsupportedNetwork {
+            network: "stellar:testnet".into(),
+        };
+        assert_eq!(err_net.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_net.settle_reason_code(), "invalid_payment_payload");
+
+        let err_sign = X402Error::Signing(SorochargeError::UnsupportedNetwork {
+            network: "".into(),
+        });
+        assert_eq!(err_sign.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_sign.settle_reason_code(), "invalid_payment_payload");
+
+        let err_xdr_enc = X402Error::XdrEncodingFailed {
+            reason: "test".into(),
+        };
+        assert_eq!(err_xdr_enc.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_xdr_enc.settle_reason_code(), "invalid_payment_payload");
+
+        let err_inv_pay = X402Error::InvalidPaymentPayload {
+            reason: "test".into(),
+        };
+        assert_eq!(err_inv_pay.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_inv_pay.settle_reason_code(), "invalid_payment_payload");
+
+        let err_xdr_dec = X402Error::XdrDecodingFailed {
+            reason: "test".into(),
+        };
+        assert_eq!(err_xdr_dec.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_xdr_dec.settle_reason_code(), "invalid_payment_payload");
+
+        let err_shape = X402Error::UnexpectedTransactionShape {
+            reason: "test".into(),
+        };
+        assert_eq!(err_shape.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_shape.settle_reason_code(), "invalid_payment_payload");
+
+        let err_cred = X402Error::ForbiddenCredentialType;
+        assert_eq!(err_cred.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_cred.settle_reason_code(), "invalid_payment_payload");
+
+        let err_conflict = X402Error::FacilitatorAddressConflict;
+        assert_eq!(err_conflict.verify_reason_code(), "invalid_payment_payload");
+        assert_eq!(err_conflict.settle_reason_code(), "invalid_payment_payload");
+
+        let err_rpc = X402Error::RpcFailed {
+            reason: "test".into(),
+        };
+        assert_eq!(err_rpc.verify_reason_code(), "rpc_failed");
+        assert_eq!(err_rpc.settle_reason_code(), "rpc_failed");
+
+        let err_fee = X402Error::FeeExceedsCeiling { fee_stroops: 100, ceiling_stroops: 50 };
+        assert_eq!(err_fee.verify_reason_code(), "fee_exceeds_ceiling");
+        assert_eq!(err_fee.settle_reason_code(), "fee_exceeds_ceiling");
+
+        let err_settle = X402Error::SettlementFailed {
+            reason: "test".into(),
+        };
+        assert_eq!(err_settle.verify_reason_code(), "internal_error");
+        assert_eq!(err_settle.settle_reason_code(), "settlement_failed");
     }
 }
