@@ -43,7 +43,7 @@ use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use sorocharge_signer::{Address, Signer, SorochargeError};
 use sorocharge_x402::{
     Facilitator, FacilitatorConfig, PaymentPayload, PaymentRequired, PaymentRequirements,
-    ResourceInfo, SettlementResponse, StellarExtra, VerifyRequest,
+    PaymentRequirementsBuilder, ResourceInfo, SettlementResponse, VerifyRequest,
 };
 use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
 
@@ -170,19 +170,6 @@ async fn main() {
 
     let signer = KeypairSigner::from_secret_seed(&facilitator_seed);
     let pay_to = signer.address().to_string();
-let requirements = PaymentRequirements::builder()
-        .scheme("exact")
-        .network("stellar:testnet")
-        .amount(amount)
-        .asset(asset)
-        .pay_to(pay_to)
-        .max_timeout_seconds(60)
-        .extra(StellarExtra {
-            are_fees_sponsored: true,
-        })
-        .build()
-        .expect("valid requirements");
-
     // Both live as long as the process, so leaking them gives the shared
     // facilitator the 'static borrows it needs.
     let rpc: &'static _ = Box::leak(Box::new(
@@ -197,8 +184,18 @@ let requirements = PaymentRequirements::builder()
     )
     .expect("unsupported network passphrase");
     let state = Arc::new(AppState {
-facilitator,
-        requirements,
+        facilitator,
+        // The builder refuses a malformed amount, asset or recipient here,
+        // at startup, instead of sending clients a 402 they cannot pay.
+        requirements: PaymentRequirementsBuilder::new()
+            .network("stellar:testnet")
+            .amount(amount)
+            .asset(asset)
+            .pay_to(pay_to)
+            .max_timeout_seconds(60)
+            .are_fees_sponsored(true)
+            .build()
+            .expect("valid payment requirements"),
         resource: ResourceInfo {
             url: format!("http://{bind}/resource"),
             description: Some("local test resource".to_string()),

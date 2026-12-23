@@ -125,6 +125,17 @@ pub enum X402Error {
     ///   here too, because in both cases this facilitator cannot settle on
     ///   the requested network and the caller's correct action is the same.
     UnsupportedNetwork { network: String },
+    /// A [`PaymentRequirementsBuilder`](crate::PaymentRequirementsBuilder)
+    /// amount is missing, or is not a canonical positive integer string.
+    InvalidAmount { amount: String },
+    /// A builder's asset is missing, or is not a contract address (`C...`).
+    InvalidAsset { asset: String },
+    /// A builder's recipient is missing, or is not an account address (`G...`).
+    InvalidPayTo { pay_to: String },
+    /// A builder's scheme is not `"exact"`, the only one this crate implements.
+    InvalidScheme { scheme: String },
+    /// A builder's `max_timeout_seconds` is zero.
+    InvalidMaxTimeoutSeconds { max_timeout_seconds: u64 },
     /// `paymentRequirements.maxTimeoutSeconds` was `0`.
     ///
     /// A zero timeout would make the derived `valid_until_ledger` equal to
@@ -247,7 +258,9 @@ pub enum X402Error {
     /// reported here: once verification has passed, `settle` reports those
     /// as [`X402Error::SettlementFailed`] instead, except a timeout, which is
     /// reported as [`X402Error::SettlementUnknown`] because the transaction
-    /// may still have landed.
+    /// may still have landed. Per this enum's top-level doc, this variant
+    /// never escapes `Facilitator::verify` or `Facilitator::settle` as an
+    /// `Err`: both surface it as a `false`/`error_reason` wire response.
     RpcFailed { reason: String },
     /// A Stellar RPC call exceeded the facilitator's configured per-call
     /// timeout (`FacilitatorConfig::rpc_timeout`). `method` names the RPC
@@ -275,28 +288,40 @@ pub enum X402Error {
     /// Verification succeeded but on-chain settlement failed.
     ///
     /// Audited: the only return site is `settle` in `facilitator.rs`, when
-    /// `sendTransaction` or polling `getTransaction` returns an error after
-    /// every verification check has passed, or when a duplicate call gives up
-    /// waiting for the original. The transaction may still land: repeating
-    /// `settle` with the same request looks it up without submitting again.
-    /// A transaction that is submitted but ends in a status other than
-    /// `SUCCESS` does not return this variant: `settle` returns `Ok` with a
-    /// `SettlementResponse` whose `success` is `false` and whose
-    /// `error_reason` carries that status, per the x402 `/settle` response
-    /// shape.
+    /// `sendTransaction` or polling `getTransaction` fails outright (not
+    /// merely resolves to a non-`SUCCESS` status) after every verification
+    /// check has passed, or when a duplicate call gives up waiting for the
+    /// original. The transaction may still land: repeating `settle` with the
+    /// same request looks it up without submitting again. A transaction that
+    /// is submitted but ends in a status other than `SUCCESS` does not return
+    /// this variant: `settle` reports that case with a `SettlementResponse`
+    /// whose `success` is `false` and whose `error_reason` carries that
+    /// status, per the x402 `/settle` response shape.
     SettlementFailed { reason: String },
-/// The amount is not a positive integer string.
-    InvalidAmount { amount: String },
-    /// The asset string is not a valid Stellar contract address (C...). concurrency/parsing check.
-    InvalidAsset { asset: String },
-    /// The pay_to string is not a valid Stellar account address (G...). concurrency/parsing check.
-    InvalidPayTo { pay_to: String },
-    /// The network string is not supported or malformed.
-    InvalidNetwork { network: String },
-    /// The scheme string is invalid or unsupported.
-    InvalidScheme { scheme: String },
-    /// The max_timeout_seconds is invalid or zero.
-    InvalidMaxTimeoutSeconds { max_timeout_seconds: u64 },
+    /// The transaction landed with `status == "SUCCESS"`, but the events in
+    /// its own result meta do not show the expected SEP-41 transfer that was
+    /// verified pre-submission.
+    ///
+    /// Simulation and execution can diverge: on-chain state can change
+    /// between the pre-submission simulation and actual ledger close, or the
+    /// token contract itself can be upgraded in between. `RPC` reporting
+    /// `"SUCCESS"` only means the transaction's own operations did not trap
+    /// — it says nothing about whether the specific balance movement the
+    /// payer and facilitator agreed on is what actually happened. The
+    /// transaction hash is always carried, because a resource server acting
+    /// on the receipt needs to know which landed transaction is in question
+    /// even though settlement must be treated as failed.
+    ///
+    /// Audited: the only construction site is `settle` in `facilitator.rs`,
+    /// after `getTransaction` reports `"SUCCESS"`, when re-running
+    /// `verify_transfer_effects` against the landed transaction's own
+    /// result-meta events fails. Per this enum's top-level doc it never
+    /// escapes `settle` as an `Err`: `settle` reports it as
+    /// `SettlementResponse { success: false, transaction, error_reason }`.
+    SettledTransferMismatch {
+        transaction_hash: String,
+        reason: String,
+    },
     /// The transaction was submitted (or may have been submitted) but the
     /// facilitator timed out waiting for `sendTransaction` / confirmation.
     ///
@@ -411,6 +436,21 @@ impl fmt::Display for X402Error {
                 f,
                 "no accepts[] entry names the exact scheme on a supported Stellar network"
             ),
+            Self::InvalidAmount { amount } => {
+                write!(f, "amount must be a positive integer string, got {amount:?}")
+            }
+            Self::InvalidAsset { asset } => {
+                write!(f, "asset must be a contract address (C...), got {asset:?}")
+            }
+            Self::InvalidPayTo { pay_to } => {
+                write!(f, "payTo must be an account address (G...), got {pay_to:?}")
+            }
+            Self::InvalidScheme { scheme } => {
+                write!(f, "scheme must be \"exact\", got {scheme:?}")
+            }
+            Self::InvalidMaxTimeoutSeconds {
+                max_timeout_seconds,
+            } => write!(f, "maxTimeoutSeconds must be at least 1, got {max_timeout_seconds}"),
             Self::UnsupportedNetwork { network } => {
                 write!(f, "unsupported network: {network}")
             }
@@ -453,12 +493,14 @@ impl fmt::Display for X402Error {
                 "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
-Self::InvalidAmount { amount } => write!(f, "invalid amount: {amount}"),
-            Self::InvalidAsset { asset } => write!(f, "invalid asset contract address: {asset}"),
-            Self::InvalidPayTo { pay_to } => write!(f, "invalid pay_to account address: {pay_to}"),
-            Self::InvalidNetwork { network } => write!(f, "invalid network: {network}"),
-            Self::InvalidScheme { scheme } => write!(f, "invalid scheme: {scheme}"),
-            Self::InvalidMaxTimeoutSeconds { max_timeout_seconds } => write!(f, "invalid max_timeout_seconds: {max_timeout_seconds}"),
+            Self::SettledTransferMismatch {
+                transaction_hash,
+                reason,
+            } => write!(
+                f,
+                "landed transaction {transaction_hash} does not show the expected transfer: \
+                 {reason}"
+            ),
             Self::SettlementUnknown { reason } => {
                 write!(f, "settlement outcome unknown: {reason}")
             }

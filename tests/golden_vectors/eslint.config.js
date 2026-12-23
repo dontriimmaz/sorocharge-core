@@ -17,6 +17,7 @@ export default [
       globals: {
         Buffer: "readonly",
         console: "readonly",
+        URL: "readonly",
       },
     },
     rules: js.configs.recommended.rules,
